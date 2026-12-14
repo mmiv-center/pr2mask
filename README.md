@@ -187,18 +187,81 @@ The secondary capture report uses some private tags for the computed biomarkers 
  - 0x0041,0x1010 (version of pr2mask, VR: LO), 
  - 0x0041,0x1011 (report type, VR: LO), 
  - 0x0041,0x1020 (computed measures string in json format, VR: OB)
- - 0x0041,0x1021 (gzipped mask array values, x as fastest running index VR: OB)
+ - 0x0041,0x1021 (mask volume as self-describing text in the PR2MASK-Mask format, see below, VR: UT)
  - 0x0041,0x1022 (size of the mask array x, y, z, VR: DS, VM: 3), and
  - 0x0041,0x1023 (data type, e.g. "signed short").
- 
- To extract the mask from the report file read the tag value (here as base64) and uncompress using gunzip:
 
-```bash
-dcm2json reports.dcm | jq -r '."00411021".InlineBinary' | base64 -d > /tmp/mask_from_report.bin.gz
-gunzip /tmp/mask_from_report.bin.gz
+The same mask text is also added as the "Mask" entry of the "meta-data" objects in the JSON output.
+
+#### PR2MASK-Mask format
+
+The mask is stored as UTF-8 text with an AmiraMesh-style header followed by a single line containing base64(gzip(voxel values)). The header contains everything needed to reconstruct the volume in patient coordinates:
+
+```
+# PR2MASK-Mask 1.1 UTF-8
+# Created by pr2mask 0.9.3 (VERSION=algo01_v02) on 2026-12-14T10:22:03Z
+
+define Lattice 512 512 120
+
+Parameters {
+    ContentType "LabelMask",
+    DataType "int16",
+    ByteOrder "LITTLE_ENDIAN",
+    IndexOrder "XYZ",
+    CoordinateSystem "DICOM-LPS",
+    Units "mm",
+    Origin -175 -190.5 -32.25,
+    Spacing 0.68359 0.68359 2.5,
+    AxisI 1 0 0,
+    AxisJ 0 1 0,
+    AxisK 0 0 1,
+    StudyInstanceUID "1.3.6.1.4.1....",
+    FrameOfReferenceUID "1.3.6.1.4.1....",
+    ReferencedImageSeriesUID "1.3.6.1.4.1....",
+    MaskSeriesInstanceUID "1.3.6.1.4.1....",
+    Labels {
+        0 "background",
+        1 "label 1"
+    }
+    Encoding "gzip+base64",
+    DataSize 62914560,
+    CompressedSize 183422,
+    EncodedSize 244564
+}
+
+Lattice { int16 Labels } @1(gzip+base64,244564)
+
+# Data section follows
+@1
+H4sIAAAAAAAA/+3BAQ0AAADCoPdPbQ8H...AAA8G0BAAA=
 ```
 
-To interpret the binary values you will need the dimensions of the input data and the data type (0041,1022 and 0041,1023).
+ - `define Lattice` is the number of voxels in x, y and z. Voxel values are stored with x as the fastest running index, then y, then z.
+ - `Origin` is the center of voxel (0,0,0) in DICOM patient coordinates (LPS, mm). Voxel (i,j,k) is located at `Origin + i*Spacing[0]*AxisI + j*Spacing[1]*AxisJ + k*Spacing[2]*AxisK`.
+ - `DataSize` is the number of uncompressed bytes, `CompressedSize` the size of the gzip stream and `EncodedSize` the number of base64 characters on the line after `@1`. A different length indicates a truncated value.
+ - The DICOM value may be padded with a trailing space to an even length; readers should ignore whitespace after the data line.
+
+To extract the mask from the report file:
+
+```bash
+dcm2json report.dcm | jq -r '."00411021".Value[0]' > /tmp/mask.txt
+sed -n '/^@1$/{n;p;q;}' /tmp/mask.txt | base64 -d | gunzip > /tmp/mask.raw
+```
+
+or in Python:
+
+```python
+import base64, gzip, re, numpy as np
+txt = open("/tmp/mask.txt", encoding="utf-8").read()
+hdr, rest = txt.split("\n@1\n", 1)
+payload = rest.split("\n", 1)[0].strip()
+nx, ny, nz = map(int, re.search(r"define Lattice (\d+) (\d+) (\d+)", hdr).groups())
+assert len(payload) == int(re.search(r"EncodedSize (\d+)", hdr).group(1))
+raw = gzip.decompress(base64.b64decode(payload))
+vol = np.frombuffer(raw, dtype="<i2").reshape(nz, ny, nx)
+```
+
+Reports created by older versions of pr2mask store only the gzip stream (VR: OB) in 0041,1021. Read those with `jq -r '."00411021".InlineBinary' | base64 -d | gunzip`; the dimensions and data type are in 0041,1022 and 0041,1023.
 
 ### Use partial polygonal outlines for 3D segmentation
 

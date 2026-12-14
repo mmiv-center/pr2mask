@@ -75,7 +75,11 @@
 
 #include <codecvt>
 #include <locale> // wstring_convert
+#include <ctime>
+#include <iomanip>
 #include <map>
+#include <set>
+#include <type_traits>
 #include <zip.h>
 
 #include "mytypes.h"
@@ -2033,7 +2037,7 @@ std::string getCompressedMaskString(MaskImageType::Pointer mask) {
     boost::iostreams::filtering_ostream out;
     out.push(boost::iostreams::gzip_compressor());
     out.push(compressed);
-    out.write((char *)buffer, size[0]*size[1]*size[2]*pixelMemSize);
+    out.write((char *)buffer, (size_t)size[0]*size[1]*size[2]*pixelMemSize);
   }
 
   return compressed.str();
@@ -2052,6 +2056,104 @@ std::string base64_encode_beast(const std::string& input) {
     // Trim the output string to the exact bytes written
     output.resize(written);
     return output;
+}
+
+// quote a string for the mask header (escape backslash and double quote)
+static std::string maskHeaderQuote(const std::string &in) {
+  std::string out("\"");
+  for (char c : in) {
+    if (c == '"' || c == '\\')
+      out.push_back('\\');
+    if (c == '\n' || c == '\r')
+      c = ' ';
+    out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+static std::string trimDicomValue(std::string s) {
+  s.erase(std::find_if(s.rbegin(), s.rend(), [](unsigned char ch) { return ch != ' ' && ch != '\0'; }).base(), s.end());
+  s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](unsigned char ch) { return ch != ' '; }));
+  return s;
+}
+
+// Encode a mask volume as a self-describing UTF-8 text (AmiraMesh-style header + base64(gzip(voxels))).
+// See README.md "Mask storage format" for a description of the format.
+std::string getMaskString(MaskImageType::Pointer mask, Report *report, const itk::MetaDataDictionary &dict,
+                          std::string imageSeries, std::string labelSeries) {
+  MaskImageType::RegionType region = mask->GetLargestPossibleRegion();
+  MaskImageType::SizeType size = region.GetSize();
+  MaskImageType::PixelType *buffer = mask->GetPixelContainer()->GetBufferPointer();
+  size_t numVoxels = (size_t)size[0] * size[1] * size[2];
+  size_t dataSize = numVoxels * sizeof(MaskImageType::PixelType);
+  static_assert(std::is_same<MaskImageType::PixelType, signed short>::value, "mask header assumes int16 voxels");
+
+  std::string gz = getCompressedMaskString(mask);
+  std::string b64 = base64_encode_beast(gz); // standard alphabet, padded, no line breaks
+
+  std::set<MaskImageType::PixelType> labels;
+  for (size_t i = 0; i < numVoxels; i++)
+    labels.insert(buffer[i]);
+  labels.insert(0);
+
+  std::string frameOfReferenceUID;
+  itk::ExposeMetaData<std::string>(dict, "0020|0052", frameOfReferenceUID);
+  std::string studyInstanceUID = report->StudyInstanceUID;
+  if (studyInstanceUID.empty())
+    itk::ExposeMetaData<std::string>(dict, "0020|000d", studyInstanceUID);
+
+  const uint16_t one = 1;
+  bool littleEndian = *(const unsigned char *)&one == 1;
+
+  char timeStr[64] = "";
+  std::time_t t = std::time(nullptr);
+  std::strftime(timeStr, sizeof(timeStr), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
+
+  MaskImageType::PointType origin = mask->GetOrigin();
+  MaskImageType::SpacingType spacing = mask->GetSpacing();
+  MaskImageType::DirectionType direction = mask->GetDirection(); // column j is the direction of index axis j
+
+  std::ostringstream h;
+  h.imbue(std::locale::classic());
+  h << std::setprecision(10);
+  h << "# PR2MASK-Mask 1.1 UTF-8\n";
+  h << "# Created by pr2mask " << report->pr2maskVersionString;
+  if (!report->VersionString.empty())
+    h << " (VERSION=" << report->VersionString << ")";
+  h << " on " << timeStr << "\n\n";
+  h << "define Lattice " << size[0] << " " << size[1] << " " << size[2] << "\n\n";
+  h << "Parameters {\n";
+  h << "    ContentType \"LabelMask\",\n";
+  h << "    DataType \"int16\",\n";
+  h << "    ByteOrder \"" << (littleEndian ? "LITTLE_ENDIAN" : "BIG_ENDIAN") << "\",\n";
+  h << "    IndexOrder \"XYZ\",\n";
+  h << "    CoordinateSystem \"DICOM-LPS\",\n";
+  h << "    Units \"mm\",\n";
+  h << "    Origin " << origin[0] << " " << origin[1] << " " << origin[2] << ",\n";
+  h << "    Spacing " << spacing[0] << " " << spacing[1] << " " << spacing[2] << ",\n";
+  const char *axisNames[3] = {"AxisI", "AxisJ", "AxisK"};
+  for (int j = 0; j < 3; j++)
+    h << "    " << axisNames[j] << " " << direction[0][j] << " " << direction[1][j] << " " << direction[2][j] << ",\n";
+  h << "    StudyInstanceUID " << maskHeaderQuote(trimDicomValue(studyInstanceUID)) << ",\n";
+  h << "    FrameOfReferenceUID " << maskHeaderQuote(trimDicomValue(frameOfReferenceUID)) << ",\n";
+  h << "    ReferencedImageSeriesUID " << maskHeaderQuote(trimDicomValue(imageSeries)) << ",\n";
+  h << "    MaskSeriesInstanceUID " << maskHeaderQuote(trimDicomValue(labelSeries)) << ",\n";
+  h << "    Labels {\n";
+  for (auto it = labels.begin(); it != labels.end(); ++it) {
+    h << "        " << *it << " " << maskHeaderQuote(*it == 0 ? "background" : "label " + std::to_string(*it));
+    h << (std::next(it) != labels.end() ? ",\n" : "\n");
+  }
+  h << "    }\n";
+  h << "    Encoding \"gzip+base64\",\n";
+  h << "    DataSize " << dataSize << ",\n";
+  h << "    CompressedSize " << gz.size() << ",\n";
+  h << "    EncodedSize " << b64.size() << "\n";
+  h << "}\n\n";
+  h << "Lattice { int16 Labels } @1(gzip+base64," << b64.size() << ")\n\n";
+  h << "# Data section follows\n";
+  h << "@1\n";
+  return h.str() + b64 + "\n";
 }
 
 template <typename T>
@@ -2126,8 +2228,8 @@ void computeBiomarkers(Report *report, std::string output_path, std::string imag
   MaskImageType::Pointer mask = reader->GetOutput();
   // using the above generator we can read in the image and label series again as volumes
 
-  // store the mask compressed in the report
-  report->mask_compressed = getCompressedMaskString(mask);
+  // store the mask as self-describing text (header + base64(gzip(voxels))) in the report
+  report->mask_encoded = getMaskString(mask, report, dicomIO->GetMetaDataDictionary(), imageSeries, labelSeries);
   MaskImageType::RegionType region = mask->GetLargestPossibleRegion();
   MaskImageType::SizeType size = region.GetSize();
   report->mask_size[0] = size[0];
@@ -3478,7 +3580,8 @@ int main(int argc, char *argv[]) {
           { "InputMaskSeriesIdentifier", maskSeriesIdentifier },
       	  { "ReportSOPInstanceUID", report->SOPInstanceUID },
           { "InstitutionName", report->InstitutionName },
-          { "Summary", report->summary }
+          { "Summary", report->summary },
+          { "Mask", report->mask_encoded }
         };
         resultJSON["meta-data"].push_back(obj);
         // produce a REDCap friendly output format for the measures

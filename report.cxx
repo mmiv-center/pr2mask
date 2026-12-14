@@ -104,7 +104,7 @@ Report *getDefaultReportStruct() {
   report->TextTopRight = std::string("");
   report->TextTopRightLabels = std::map<int, std::string>();
 
-  report->mask_compressed = std::string("");
+  report->mask_encoded = std::string("");
   return report;
 }
 
@@ -451,12 +451,15 @@ void addPrivateElements(gdcm::DataSet& ds, Report *report) {
   de3.SetByteValue(measures_str.c_str(), measures_str.size());
   ds.Insert(de3);
 
-  // and add the mask compressed as well
-  if (report->mask_compressed.size() > 0) {
+  // and add the mask as text (PR2MASK-Mask format: header + base64(gzip(voxels)))
+  if (report->mask_encoded.size() > 0) {
     gdcm::Tag privateTag4(0x0041, 0x1021); // Mask
     gdcm::DataElement de4(privateTag4);
-    de4.SetVR(gdcm::VR::OB);
-    de4.SetByteValue(report->mask_compressed.c_str(), report->mask_compressed.size());
+    de4.SetVR(gdcm::VR::UT);
+    std::string maskText = report->mask_encoded;
+    if (maskText.size() % 2 == 1)
+      maskText.push_back(' '); // UT values are padded to even length with a space
+    de4.SetByteValue(maskText.c_str(), maskText.size());
     ds.Insert(de4);
 
     double values[] = {

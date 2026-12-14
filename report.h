@@ -49,7 +49,7 @@ typedef struct {
   std::vector<std::string> keyImageTexts;
   std::vector<std::vector<std::string> > summary;
   std::vector<std::map<std::string, std::string> > measures;
-  std::string mask_compressed;
+  std::string mask_encoded; // PR2MASK-Mask text: UTF-8 header + base64(gzip(voxels))
   unsigned long mask_size[3];
 } Report;
 
