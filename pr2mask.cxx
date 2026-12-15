@@ -82,6 +82,7 @@ using json = nlohmann::json;
 using namespace boost::filesystem;
 
 json resultJSON;
+bool shiftinplane11;
 
 //
 // Generate a uuid for use as fixed id based on an input string
@@ -1419,8 +1420,11 @@ ImageType2D::Pointer createMaskFromStorage(ImageType2D::Pointer im2change, std::
 
       // the masks in the slice direction appear to be shifted by a voxel, correct this here
       // This seems to be fixed now in Sectra. Reverse this fix for now.
-      //x -= 1;
-      //y -= 1;
+      // New update, shift is required again, make this an option to pr2mask "--ShiftInPlane11".
+      if (shiftinplane11) {
+        x -= 1;
+        y -= 1;
+      }
 
       // limit the coordinates in pixel to the bounding box
       if (x < 0)
@@ -2123,6 +2127,9 @@ int main(int argc, char *argv[]) {
   command.SetOption("Verbose", "v", false, "Print more verbose output");
   command.SetOptionLongTag("Verbose", "verbose");
 
+  command.SetOption("ShiftInPlane11", "s", false, "Shift the polygon coordinates by x-=1 and y-=1 before scanline conversion");
+  command.SetOptionLongTag("ShiftInPlane11", "shiftinplane11");
+  
   // we should remove all other computations and only produce the mask, no other folders, make -o default
   command.SetOption("NoBiomarker", "o", false, "Do not create biomarker to speed up mask processing");
   command.SetOptionLongTag("NoBiomarker", "nobiomarker");
@@ -2155,6 +2162,10 @@ int main(int argc, char *argv[]) {
   bool verbose = false;
   if (command.GetOptionWasSet("Verbose"))
     verbose = true;
+
+  shiftinplane11 = false;
+  if (command.GetOptionWasSet("ShiftInPlane11"))
+     shiftinplane11 = true;
 
   float brightness_contrast_ll = 0.01;
   float brightness_contrast_ul = 0.999;
