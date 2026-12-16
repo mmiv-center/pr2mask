@@ -2081,7 +2081,8 @@ static std::string trimDicomValue(std::string s) {
 // Encode a mask volume as a self-describing UTF-8 text (AmiraMesh-style header + base64(gzip(voxels))).
 // See README.md "Mask storage format" for a description of the format.
 std::string getMaskString(MaskImageType::Pointer mask, Report *report, const itk::MetaDataDictionary &dict,
-                          std::string imageSeries, std::string labelSeries) {
+                          std::string imageSeries, std::string labelSeries,
+                          const std::map<MaskImageType::PixelType, std::string> &labelNames = {}) {
   MaskImageType::RegionType region = mask->GetLargestPossibleRegion();
   MaskImageType::SizeType size = region.GetSize();
   MaskImageType::PixelType *buffer = mask->GetPixelContainer()->GetBufferPointer();
@@ -2141,7 +2142,9 @@ std::string getMaskString(MaskImageType::Pointer mask, Report *report, const itk
   h << "    MaskSeriesInstanceUID " << maskHeaderQuote(trimDicomValue(labelSeries)) << ",\n";
   h << "    Labels {\n";
   for (auto it = labels.begin(); it != labels.end(); ++it) {
-    h << "        " << *it << " " << maskHeaderQuote(*it == 0 ? "background" : "label " + std::to_string(*it));
+    auto named = labelNames.find(*it);
+    std::string name = named != labelNames.end() ? named->second : (*it == 0 ? "background" : "label " + std::to_string(*it));
+    h << "        " << *it << " " << maskHeaderQuote(name);
     h << (std::next(it) != labels.end() ? ",\n" : "\n");
   }
   h << "    }\n";
@@ -2335,11 +2338,10 @@ void computeBiomarkers(Report *report, std::string output_path, std::string imag
       binaryFilter->Update();
 
       ImageType::Pointer binaryMask = binaryFilter->GetOutput();
-      // now compress and encode this binary mask
-      std::string compressedMask = getCompressedMaskString(binaryMask);
-      // use base64 encoding to store this in the report
-      std::string base64Mask = base64_encode_beast(compressedMask);
-      meas->insert(std::make_pair("mask_base64_gzip_compressed", base64Mask));
+      // store this binary mask as self-describing text (PR2MASK-Mask header + base64(gzip(voxels)))
+      std::string regionMask = getMaskString(binaryMask, report, dicomIO->GetMetaDataDictionary(), imageSeries, labelSeries,
+                                             {{1, "region " + std::to_string(labelObject->GetLabel())}});
+      meas->insert(std::make_pair("mask_base64_gzip_compressed", regionMask));
 
       meas->insert(std::make_pair("mask_size_x", std::to_string(binaryMask->GetLargestPossibleRegion().GetSize()[0])));
       meas->insert(std::make_pair("mask_size_y", std::to_string(binaryMask->GetLargestPossibleRegion().GetSize()[1])));
